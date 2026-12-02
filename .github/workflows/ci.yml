@@ -7,12 +7,33 @@ on:
         description: Exact 40-character candidate commit (empty uses selected revision)
         required: false
         type: string
+      receipts_url:
+        description: HTTPS dependency receipts matching the candidate Cargo.lock
+        required: true
+        type: string
+      receipts_sha256:
+        description: Independently trusted SHA-256 of the dependency receipts
+        required: true
+        type: string
   workflow_call:
     inputs:
       ref:
         description: Exact candidate commit to validate
         required: true
         type: string
+      receipts_url:
+        required: true
+        type: string
+      receipts_sha256:
+        required: true
+        type: string
+    outputs:
+      proof_sha256:
+        description: SHA-256 of the verified registry projection proof
+        value: ${{ jobs.quality.outputs.proof_sha256 }}
+      bundle_name:
+        description: Exact validation artifact to reuse when resuming publication
+        value: ${{ jobs.quality.outputs.bundle_name }}
 
 permissions:
   contents: read
@@ -20,6 +41,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CANDIDATE_SHA: ${{ inputs.ref || github.sha }}
+  PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
   core:
@@ -68,11 +90,32 @@ jobs:
 
   quality:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: source
+    outputs:
+      proof_sha256: ${{ steps.registry.outputs.proof_sha256 }}
+      bundle_name: ${{ steps.registry.outputs.bundle_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+          path: source
+      - name: Check out immutable Project Z release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LIghtJUNction/project-z
+          ref: 8df81739982dd60c760d0d47c4f7b02df0e1db74
+          path: project-z-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.gitmodules
+            /scripts/cargo_versions.py
+            /scripts/release_projection.py
+            /scripts/release_receipts.py
+            /scripts/release_projection_receipts.py
       - name: Verify fixed candidate identity
         run: |
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -85,7 +128,29 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: python3 scripts/bump_version.py none
       - name: Validate release orchestration without publishing
+        env:
+          PROJECT_Z_TOOLS: ${{ github.workspace }}/project-z-tools
         run: python3 -m unittest discover -s scripts -p "*_tests.py"
       - name: Check package contents and fixtures
         run: python3 tools/check_package.py
-      - run: cargo package --locked
+      - name: Install the fixed registry packaging toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Package, dry-run and independently rebuild the registry projection
+        id: registry
+        env:
+          DEPENDENCY_RECEIPTS_URL: ${{ inputs.receipts_url }}
+          DEPENDENCY_RECEIPTS_SHA256: ${{ inputs.receipts_sha256 }}
+        run: |
+          python3 scripts/registry_release.py --repo . --commit "$CANDIDATE_SHA" \
+            --tools "$GITHUB_WORKSPACE/project-z-tools" \
+            --receipts-url "$DEPENDENCY_RECEIPTS_URL" \
+            --trusted-receipts-sha256 "$DEPENDENCY_RECEIPTS_SHA256" \
+            --output "$RUNNER_TEMP/zterm-registry"
+          echo "bundle_name=zterm-registry-$CANDIDATE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Preserve the verified crate, registry lock and source proof
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.registry.outputs.bundle_name }}
+          path: ${{ runner.temp }}/zterm-registry/artifacts/
+          if-no-files-found: error
+          retention-days: 30

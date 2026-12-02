@@ -13,9 +13,20 @@ on:
         description: Full existing candidate SHA to resume; ignores bump
         required: false
         type: string
+      receipts_url:
+        description: HTTPS dependency receipts matching the candidate Cargo.lock
+        required: true
+        type: string
+      receipts_sha256:
+        description: Independently trusted SHA-256 of the dependency receipts
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
 
 concurrency:
   group: zterm-release
@@ -35,7 +46,11 @@ jobs:
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          DEPENDENCY_RECEIPTS_URL: ${{ inputs.receipts_url }}
+          DEPENDENCY_RECEIPTS_SHA256: ${{ inputs.receipts_sha256 }}
         run: |
+          [[ "$DEPENDENCY_RECEIPTS_URL" == https://* ]]
+          [[ "$DEPENDENCY_RECEIPTS_SHA256" =~ ^[0-9a-f]{64}$ ]]
           if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
             echo "::error::CARGO_REGISTRY_TOKEN is required for crate publication."
             exit 1
@@ -114,6 +129,8 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.prepare.outputs.candidate }}
+      receipts_url: ${{ inputs.receipts_url }}
+      receipts_sha256: ${{ inputs.receipts_sha256 }}
 
   publish:
     name: Publish tested candidate
@@ -121,18 +138,51 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
+    defaults:
+      run:
+        working-directory: source
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate }}
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       GH_TOKEN: ${{ github.token }}
+      PROJECT_Z_TOOLS: ${{ github.workspace }}/project-z-tools
+      DEPENDENCY_RECEIPTS_URL: ${{ inputs.receipts_url }}
+      DEPENDENCY_RECEIPTS_SHA256: ${{ inputs.receipts_sha256 }}
+      VALIDATED_PROOF_SHA256: ${{ needs.validate.outputs.proof_sha256 }}
+      VALIDATED_BUNDLE_NAME: ${{ needs.validate.outputs.bundle_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.prepare.outputs.candidate }}
           fetch-depth: 0
+          path: source
+      - name: Check out the same immutable Project Z release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LIghtJUNction/project-z
+          ref: 8df81739982dd60c760d0d47c4f7b02df0e1db74
+          path: project-z-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.gitmodules
+            /scripts/cargo_versions.py
+            /scripts/release_projection.py
+            /scripts/release_receipts.py
+            /scripts/release_projection_receipts.py
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: '1.100.0'
+      - name: Retrieve the exact candidate validation artifact
+        run: |
+          test -n "$VALIDATED_BUNDLE_NAME"
+          test -n "$VALIDATED_PROOF_SHA256"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "$VALIDATED_BUNDLE_NAME" --dir "$RUNNER_TEMP/zterm-validated"
       - name: Verify identity and finish publication
+        env:
+          VALIDATED_BUNDLE: ${{ runner.temp }}/zterm-validated
+          REGISTRY_STAGE_OUTPUT: ${{ runner.temp }}/zterm-publish
         run: python3 scripts/publish_release.py

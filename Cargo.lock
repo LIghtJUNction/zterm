@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "zinput"
 version = "0.1.3"
-source = "git+https://github.com/LIghtJUNction/zinput.git#4069bc86d2533c666a16a9703e536d8f7e1d52e3"
+source = "git+https://github.com/LIghtJUNction/zinput.git#3fecedde5870cd1f831c7de1ec2031673f22c66c"
 
 [[package]]
 name = "zterm"

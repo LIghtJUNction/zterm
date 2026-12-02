@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import tarfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -106,6 +105,16 @@ class RegistryTests(unittest.TestCase):
 
 
 class PublishTests(unittest.TestCase):
+    def test_missing_credentials_stop_before_projection_or_publication(self):
+        for environment in ({}, {"CARGO_REGISTRY_TOKEN": "fixture-token"}):
+            with self.subTest(environment=environment), patch.dict(publish.os.environ, environment, clear=True), \
+                 patch.object(publish.registry_release, "prepare") as prepare, \
+                 patch.object(publish, "run") as run:
+                with self.assertRaisesRegex(ValueError, "required for publication"):
+                    publish.main()
+                prepare.assert_not_called()
+                run.assert_not_called()
+
     @contextmanager
     def candidate(self, registry, *, tag_exists=False, tag_matches=True,
                   package_matches=True, dirty=False):
@@ -113,22 +122,41 @@ class PublishTests(unittest.TestCase):
         events = []
         with TemporaryDirectory() as directory, chdir(directory):
             Path("Cargo.toml").write_text('[package]\nname = "zterm"\nversion = "0.5.0"\n')
-            crate = Path("target/package/zterm-0.5.0.crate")
+            source = Path(directory) / "registry/source"
+            source.mkdir(parents=True)
+            (source / "Cargo.lock").write_bytes(b"fixture registry lock")
+            target = Path(directory) / "registry/build"
+            crate = target / "package/zterm-0.5.0.crate"
             crate.parent.mkdir(parents=True)
-            vcs = {"git": {"sha1": candidate if package_matches else "b" * 40,
-                           "dirty": dirty}, "path_in_vcs": ""}
-            data = json.dumps(vcs).encode()
-            with tarfile.open(crate, "w:gz") as archive:
-                member = tarfile.TarInfo("zterm-0.5.0/.cargo_vcs_info.json")
-                member.size = len(data)
-                archive.addfile(member, io.BytesIO(data))
+            crate.write_bytes(b"fixture verified by the mocked projection boundary")
             checksum = hashlib.sha256(crate.read_bytes()).hexdigest()
+            staged = {"source": source, "target": target, "crate": crate,
+                      "proof_path": Path(directory) / "registry-validation.json",
+                      "registry_lock": source / "Cargo.lock",
+                      "proof": {"sha256": checksum,
+                                "registry_lock_sha256": hashlib.sha256((source / "Cargo.lock").read_bytes()).hexdigest()}}
             environment = {
                 "VERSION": "0.5.0", "CANDIDATE_SHA": candidate,
                 "GITHUB_REPOSITORY": "LIghtJUNction/zterm",
                 "CARGO_REGISTRY_TOKEN": "mocked-without-reading-environment",
                 "GH_TOKEN": "mocked-without-reading-environment",
+                "PROJECT_Z_TOOLS": "/fixture/pinned-tools",
+                "DEPENDENCY_RECEIPTS_URL": "https://example.invalid/dependencies.json",
+                "DEPENDENCY_RECEIPTS_SHA256": "c" * 64,
+                "REGISTRY_STAGE_OUTPUT": str(Path(directory) / "registry"),
+                "VALIDATED_BUNDLE": "/fixture/validated-bundle",
+                "VALIDATED_PROOF_SHA256": "d" * 64,
             }
+
+            def prepare(repo, tools, commit, url, receipt_sha, destination, **kwargs):
+                self.assertEqual(commit, candidate)
+                self.assertEqual(receipt_sha, environment["DEPENDENCY_RECEIPTS_SHA256"])
+                self.assertEqual(kwargs, {"validated_bundle": environment["VALIDATED_BUNDLE"],
+                                         "validated_proof_sha256": environment["VALIDATED_PROOF_SHA256"]})
+                if not package_matches or dirty:
+                    raise ValueError("Fixture projection rejected modified or dirty source")
+                events.append(("projection-verified",))
+                return staged
 
             def output(*command):
                 if command == ("git", "rev-parse", "HEAD"):
@@ -143,10 +171,15 @@ class PublishTests(unittest.TestCase):
                 events.append(command)
 
             def process(command, **kwargs):
-                events.append(tuple(command))
                 if command[:2] == ["git", "show-ref"]:
+                    events.append(tuple(command))
                     return SimpleNamespace(returncode=0 if tag_exists else 1)
-                if command == ["cargo", "publish", "--locked"]:
+                if command[:2] == ["cargo", "publish"]:
+                    self.assertEqual(command, ["cargo", "publish", "--locked", "--registry", "crates-io",
+                                               "--target-dir", str(target)])
+                    self.assertEqual(kwargs["cwd"], source)
+                    self.assertEqual(kwargs["env"]["RUSTUP_TOOLCHAIN"], "1.100.0")
+                    events.append(("cargo", "publish", "--locked"))
                     return SimpleNamespace(returncode=0)
                 raise AssertionError(command)
 
@@ -160,6 +193,7 @@ class PublishTests(unittest.TestCase):
             with patch.object(publish, "require_environment", side_effect=environment.__getitem__), \
                  patch.object(publish, "output", side_effect=output), \
                  patch.object(publish, "run", side_effect=run), \
+                 patch.object(publish.registry_release, "prepare", side_effect=prepare), \
                  patch.object(publish.subprocess, "run", side_effect=process), \
                  patch.object(publish, "registry_checksum", side_effect=registry_checksum), \
                  patch.object(publish, "finish_github_release",
@@ -174,6 +208,7 @@ class PublishTests(unittest.TestCase):
         self.assertLess(events.index(("registry", "matching")), push)
         self.assertLess(push, events.index(("github-release",)))
         self.assertIn(("python3", "tools/check_package.py"), events)
+        self.assertLess(events.index(("projection-verified",)), events.index(("cargo", "publish", "--locked")))
         self.assertIn(("cargo", "publish", "--locked"), events)
 
     def test_matching_existing_version_resumes_without_republishing(self):
@@ -207,6 +242,47 @@ class PublishTests(unittest.TestCase):
                 publish.main()
         self.assertNotIn(("git", "push", "origin", "refs/tags/v0.5.0"), events)
         self.assertNotIn(("github-release",), events)
+
+
+class ReleaseAssetTests(unittest.TestCase):
+    @contextmanager
+    def assets(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = [root / name for name in ("zterm-0.5.0.crate", "registry-validation.json", "registry.Cargo.lock")]
+            for index, path in enumerate(files):
+                path.write_text("release fixture " + str(index))
+            assets = [{"name": path.name, "state": "uploaded", "size": path.stat().st_size,
+                       "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()} for path in files]
+            record = {"assets": assets, "draft": False, "tag_name": "v0.5.0", "html_url": "fixture://release"}
+            args = ("v0.5.0", "0.5.0", files[0], assets[0]["digest"].removeprefix("sha256:"), files[1], files[2])
+            with redirect_stdout(io.StringIO()):
+                yield record, args
+
+    def test_matching_crate_and_evidence_resume_without_uploads(self):
+        with self.assets() as (record, args), patch.object(publish, "release_record", return_value=record), \
+             patch.object(publish, "run") as run:
+            publish.finish_github_release(*args)
+            run.assert_not_called()
+
+    def test_mismatched_existing_source_proof_is_not_overwritten(self):
+        with self.assets() as (record, args), patch.object(publish, "release_record", return_value=record), \
+             patch.object(publish, "run") as run:
+            record["assets"][1]["digest"] = "sha256:" + "f" * 64
+            with self.assertRaisesRegex(ValueError, "differs from the validated candidate"):
+                publish.finish_github_release(*args)
+            run.assert_not_called()
+
+    def test_missing_evidence_is_added_and_read_back(self):
+        with self.assets() as (complete, args):
+            partial = {**complete, "assets": complete["assets"][:1]}
+            with patch.object(publish, "release_record", side_effect=[partial, complete]), \
+                 patch.object(publish, "run") as run:
+                publish.finish_github_release(*args)
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[:3], ("gh", "release", "upload"))
+                self.assertNotIn("--clobber", call.args)
 
 
 if __name__ == "__main__":

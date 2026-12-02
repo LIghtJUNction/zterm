@@ -8,10 +8,11 @@ from pathlib import Path
 import re
 import subprocess
 import time
-import tarfile
 import tomllib
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+import registry_release
 
 REPOSITORY = "LIghtJUNction/zterm"
 USER_AGENT = "zterm-release (+https://github.com/LIghtJUNction/zterm)"
@@ -94,31 +95,37 @@ def verify_asset(asset: dict, crate: Path, checksum: str) -> None:
     require_matching_checksum(hashlib.sha256(data).hexdigest(), checksum, "GitHub crate asset")
 
 
-def finish_github_release(tag: str, version: str, crate: Path, checksum: str) -> None:
+def finish_github_release(tag: str, version: str, crate: Path, checksum: str,
+                          proof: Path, registry_lock: Path) -> None:
+    files = [(crate, checksum, "Rust source crate"),
+             (proof, hashlib.sha256(proof.read_bytes()).hexdigest(), "Registry projection proof"),
+             (registry_lock, hashlib.sha256(registry_lock.read_bytes()).hexdigest(), "Registry dependency lock")]
     record = release_record(tag)
     if record is None:
         run(
-            "gh", "release", "create", tag, str(crate) + "#Rust source crate",
+            "gh", "release", "create", tag, *(str(path) + "#" + label for path, _, label in files),
             "--repo", REPOSITORY, "--verify-tag", "--title", "zterm " + version,
             "--generate-notes",
         )
     else:
-        assets = [asset for asset in record["assets"] if asset["name"] == crate.name]
-        if len(assets) > 1:
-            raise ValueError("Duplicate GitHub crate assets")
-        if assets:
-            verify_asset(assets[0], crate, checksum)
-        else:
-            run("gh", "release", "upload", tag, str(crate), "--repo", REPOSITORY)
+        for path, expected, _ in files:
+            assets = [asset for asset in record["assets"] if asset["name"] == path.name]
+            if len(assets) > 1:
+                raise ValueError("Duplicate GitHub release assets: " + path.name)
+            if assets:
+                verify_asset(assets[0], path, expected)
+            else:
+                run("gh", "release", "upload", tag, str(path), "--repo", REPOSITORY)
         if record["draft"]:
             run("gh", "release", "edit", tag, "--draft=false", "--repo", REPOSITORY)
     record = release_record(tag)
     if record is None or record["draft"] or record["tag_name"] != tag:
         raise ValueError("The published GitHub Release did not read back")
-    assets = [asset for asset in record["assets"] if asset["name"] == crate.name]
-    if len(assets) != 1:
-        raise ValueError("The published GitHub crate asset did not read back")
-    verify_asset(assets[0], crate, checksum)
+    for path, expected, _ in files:
+        assets = [asset for asset in record["assets"] if asset["name"] == path.name]
+        if len(assets) != 1:
+            raise ValueError("The published GitHub release asset did not read back: " + path.name)
+        verify_asset(assets[0], path, expected)
     print(record["html_url"])
 
 
@@ -141,16 +148,16 @@ def main() -> None:
     if package["name"] != "zterm" or package["version"] != version:
         raise ValueError("Package identity differs from the candidate outputs")
     run("python3", "tools/check_package.py")
-    run("cargo", "package", "--locked")
-    crate = Path("target/package") / f"zterm-{version}.crate"
-    with tarfile.open(crate) as archive:
-        member = archive.extractfile(f"zterm-{version}/.cargo_vcs_info.json")
-        if member is None:
-            raise ValueError("Packaged crate is missing its source identity")
-        vcs = json.load(member)
-    if vcs["git"]["sha1"] != candidate or vcs["git"].get("dirty", False):
-        raise ValueError("Packaged source differs from the clean candidate")
+    staged = registry_release.prepare(
+        Path.cwd(), require_environment("PROJECT_Z_TOOLS"), candidate,
+        require_environment("DEPENDENCY_RECEIPTS_URL"), require_environment("DEPENDENCY_RECEIPTS_SHA256"),
+        require_environment("REGISTRY_STAGE_OUTPUT"),
+        validated_bundle=require_environment("VALIDATED_BUNDLE"),
+        validated_proof_sha256=require_environment("VALIDATED_PROOF_SHA256"),
+    )
+    crate = staged["crate"]
     checksum = hashlib.sha256(crate.read_bytes()).hexdigest()
+    require_matching_checksum(checksum, staged["proof"]["sha256"], "Rebuilt crate")
     existing = registry_checksum(version)
     if existing is not None:
         require_matching_checksum(existing, checksum, "Registry crate")
@@ -166,7 +173,14 @@ def main() -> None:
         raise ValueError("Could not inspect the existing release tag")
 
     if existing is None:
-        published = subprocess.run(["cargo", "publish", "--locked"], check=False)
+        published = subprocess.run(
+            ["cargo", "publish", "--locked", "--registry", "crates-io", "--target-dir", str(staged["target"])],
+            cwd=staged["source"], check=False,
+            env={**os.environ, "RUSTUP_TOOLCHAIN": registry_release.TOOLCHAIN},
+        )
+        require_matching_checksum(hashlib.sha256(crate.read_bytes()).hexdigest(), checksum, "Published local crate")
+        require_matching_checksum(hashlib.sha256((staged["source"] / "Cargo.lock").read_bytes()).hexdigest(),
+                                  staged["proof"]["registry_lock_sha256"], "Published registry lock")
         for attempt in range(12):
             existing = registry_checksum(version)
             if existing is not None:
@@ -188,7 +202,7 @@ def main() -> None:
         run("git", "tag", "-a", tag, candidate, "-m", "zterm " + version)
     run("git", "push", "origin", "refs/tags/" + tag)
     print(f"Verified crates.io zterm {version} from {candidate}")
-    finish_github_release(tag, version, crate, checksum)
+    finish_github_release(tag, version, crate, checksum, staged["proof_path"], staged["registry_lock"])
 
 
 if __name__ == "__main__":
