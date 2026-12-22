@@ -28,7 +28,7 @@ source = "git+https://github.com/LIghtJUNction/z64.git#354a5e0359e3f8c51adab53a6
 [[package]]
 name = "zgpui"
 version = "0.1.9"
-source = "git+https://github.com/LIghtJUNction/zgpui.git#9a83d9f0273691e15e00d7421146254aacb85797"
+source = "git+https://github.com/LIghtJUNction/zgpui.git#42586d0ba4a3736434553fa5ce2ef5b15ae7ae76"
 
 [[package]]
 name = "zgraphics"
@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "zinput"
 version = "0.1.3"
-source = "git+https://github.com/LIghtJUNction/zinput.git#7b483052a19056568aa60ad7cfdd9064104e029a"
+source = "git+https://github.com/LIghtJUNction/zinput.git#140f3c906f332a0cb3c84368720d07280eb4a147"
 
 [[package]]
 name = "zterm"
