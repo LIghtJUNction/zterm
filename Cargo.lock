@@ -22,18 +22,18 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "z64"
-version = "0.1.2"
-source = "git+https://github.com/LIghtJUNction/z64.git#7d7ade9c1612fac91b8bddffc26235847a1f5f3d"
+version = "0.1.3"
+source = "git+https://github.com/LIghtJUNction/z64.git#354a5e0359e3f8c51adab53a69f61845d9103cc8"
 
 [[package]]
 name = "zgpui"
 version = "0.1.9"
-source = "git+https://github.com/LIghtJUNction/zgpui.git#bd482f6868718b9766840db8ac5a04031ee4ea9d"
+source = "git+https://github.com/LIghtJUNction/zgpui.git#9a83d9f0273691e15e00d7421146254aacb85797"
 
 [[package]]
 name = "zgraphics"
-version = "0.2.0"
-source = "git+https://github.com/LIghtJUNction/zgraphics.git#aa0ed19fb706ad147aff1df54c4ef762d918e864"
+version = "0.2.1"
+source = "git+https://github.com/LIghtJUNction/zgraphics.git#9c1ca358450c1abcd17e269ad8f06d2b3ec8f037"
 dependencies = [
  "zune-core",
  "zune-inflate",
@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "zinput"
 version = "0.1.3"
-source = "git+https://github.com/LIghtJUNction/zinput.git#3fecedde5870cd1f831c7de1ec2031673f22c66c"
+source = "git+https://github.com/LIghtJUNction/zinput.git#7b483052a19056568aa60ad7cfdd9064104e029a"
 
 [[package]]
 name = "zterm"
@@ -86,4 +86,4 @@ dependencies = [
 [[package]]
 name = "zvte"
 version = "0.1.3"
-source = "git+https://github.com/LIghtJUNction/zvte.git#b4e50a5cde476fb5303060f3ecbc9200ccea5cc0"
+source = "git+https://github.com/LIghtJUNction/zvte.git#3213f9b1bbc2bf8a2028cc1729506f0255d4c8a8"
